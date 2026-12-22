@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PL2303 WebUSB test</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10161c);--panel:light-dark(#eef3f6,#1a232c);--ink:light-dark(#14212b,#e8eef2);--soft:light-dark(#4b5d69,#a3b3bf);--main:light-dark(#0b5c8a,#5bb8ea);--on:light-dark(#fff,#08202e);--ok:light-dark(#0a7a3d,#5fd693);--bad:light-dark(#b3261e,#ff9a90)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:28px;line-height:1.1;margin:0 0 4px}
+h2{font-size:18px;margin:24px 0 8px}
+p{margin:0 0 12px}.soft{color:var(--soft)}
+button,input,select{font:inherit;min-height:44px;border-radius:8px;border:1px solid var(--soft);background:var(--bg);color:var(--ink);padding:8px 14px}
+button{font-weight:600}button.main{background:var(--main);border-color:var(--main);color:var(--on)}
+button:disabled,input:disabled,select:disabled{opacity:.45}
+:focus-visible{outline:3px solid var(--main);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}.grow{flex:1 1 180px}
+ol{list-style:none;margin:16px 0;padding:0;background:var(--panel);border-radius:10px}
+li{display:grid;grid-template-columns:28px 1fr;padding:10px 14px}
+li b{grid-column:2}li small{grid-column:2;font-size:14px;color:var(--soft);overflow-wrap:anywhere}
+li::before{content:"○";grid-row:1/3;color:var(--soft);font-weight:700}
+li.ok::before{content:"✓";color:var(--ok)}li.bad::before{content:"✕";color:var(--bad)}li.bad small{color:var(--bad)}
+label{display:inline-flex;align-items:center;gap:8px;min-height:44px;margin-right:14px}
+label input{min-height:0;width:20px;height:20px}
+#log{background:var(--panel);border-radius:10px;padding:12px;height:280px;overflow:auto;font:14px/1.5 ui-monospace,monospace}
+#log div{white-space:pre-wrap;overflow-wrap:anywhere}
+.rx{color:var(--ok)}.tx{color:var(--main)}.err{color:var(--bad)}
+</style>
+</head>
+<body>
+<main>
+<h1>PL2303 WebUSB test</h1>
+<p class="soft">9600 baud, 8 data bits, no parity, 1 stop bit</p>
+
+<div class="row">
+  <button id="connect" class="main grow">Connect</button>
+  <button id="disconnect" class="grow" disabled>Disconnect</button>
+</div>
+<button id="all">Show all USB devices</button>
+
+<ol>
+  <li id="s1"><b>Browser allows WebUSB</b><small>Checking…</small></li>
+  <li id="s2"><b>Cable detected</b><small>Tap Connect and pick the PL2303</small></li>
+  <li id="s3"><b>Cable opened</b><small>Waiting</small></li>
+  <li id="s4"><b>Chip set to 9600 baud</b><small>Waiting</small></li>
+  <li id="s5"><b>Data received</b><small>Waiting</small></li>
+</ol>
+
+<h2>Send</h2>
+<div class="row">
+  <input id="text" class="grow" aria-label="Text to send" placeholder="Text to send" autocapitalize="off" autocomplete="off" spellcheck="false" disabled>
+  <select id="eol" aria-label="Line ending" disabled>
+    <option value="crlf">CR+LF</option><option value="cr">CR</option><option value="lf">LF</option><option value="">No ending</option>
+  </select>
+  <button id="send" disabled>Send</button>
+</div>
+<div>
+  <label><input type="checkbox" id="dtr" checked>DTR</label>
+  <label><input type="checkbox" id="rts" checked>RTS</label>
+  <label><input type="checkbox" id="hex">Show as hex</label>
+</div>
+
+<h2>Loopback test</h2>
+<p class="soft">With nothing else attached, join the cable's TX and RX pins, then run this. It sends a line and checks that it comes back.</p>
+<button id="loop" disabled>Run loopback test</button>
+
+<h2>Log</h2>
+<div id="log" role="log" tabindex="0"></div>
+<div class="row" style="margin-top:10px"><button id="copy">Copy log</button><button id="clear">Clear log</button></div>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const BAUD = 9600, PROLIFIC = 0x067b;
+const hex4 = n => n.toString(16).toUpperCase().padStart(4, '0');
+let dev = null, chip = '', epIn = 0, epOut = 0, inSize = 64, busy = false;
+let received = 0, echo = '', decoder = new TextDecoder();
+
+// ---------- screen ----------
+function step(id, state, text) { $(id).className = state; $(id).querySelector('small').textContent = text; }
+function log(kind, text) {
+  const box = $('log'), last = box.lastElementChild;
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  if (kind === 'rx' && last && last.className === 'rx') last.textContent += text;   // join received chunks
+  else {
+    const line = document.createElement('div');
+    line.className = kind;
+    line.textContent = { rx: '< ', tx: '> ', err: '! ' }[kind] === undefined ? text : { rx: '< ', tx: '> ', err: '! ' }[kind] + text;
+    box.append(line);
+  }
+  while (box.childElementCount > 500) box.firstElementChild.remove();
+  if (atEnd) box.scrollTop = box.scrollHeight;
+}
+function buttons() {
+  const on = !!dev;
+  $('connect').disabled = $('all').disabled = on || busy || !navigator.usb;
+  for (const id of ['disconnect', 'text', 'eol', 'send', 'loop']) $(id).disabled = !on || busy;
+}
+function waiting() {
+  step('s3', '', 'Waiting'); step('s4', '', 'Waiting'); step('s5', '', 'Waiting');
+}
+
+// ---------- PL2303 control requests ----------
+async function vendorRead(d, value) {
+  const r = await d.controlTransferIn({ requestType: 'vendor', recipient: 'device', request: 0x01, value, index: 0 }, 1);
+  if (r.status !== 'ok') throw new Error('Vendor read ' + hex4(value) + ': ' + r.status);
+  return r.data;
+}
+async function vendorWrite(d, value, index) {
+  const r = await d.controlTransferOut({ requestType: 'vendor', recipient: 'device', request: chip === 'HXN' ? 0x80 : 0x01, value, index });
+  if (r.status !== 'ok') throw new Error('Vendor write ' + hex4(value) + ': ' + r.status);
+}
+async function classWrite(d, request, value, data) {
+  const setup = { requestType: 'class', recipient: 'interface', request, value, index: 0 };
+  const r = data ? await d.controlTransferOut(setup, data) : await d.controlTransferOut(setup);
+  if (r.status !== 'ok') throw new Error('Class request ' + hex4(request) + ': ' + r.status);
+}
+
+// Work out which PL2303 family this is, because the start-up sequence differs.
+async function detectChip(d) {
+  let devClass = d.deviceClass, packet0 = 64;
+  try {   // real device descriptor: WebUSB itself does not expose bMaxPacketSize0
+    const r = await d.controlTransferIn({ requestType: 'standard', recipient: 'device', request: 6, value: 0x0100, index: 0 }, 18);
+    if (r.status === 'ok' && r.data.byteLength >= 8) { devClass = r.data.getUint8(4); packet0 = r.data.getUint8(7); }
+  } catch (e) { log('', 'Descriptor not readable, using browser values'); }
+  if (devClass === 2 || packet0 !== 64) return '01';
+  try { await vendorRead(d, 0x8080); return 'HX'; }   // older HX/TA/TB chips answer this
+  catch (e) { return 'HXN'; }                         // newer G-series chips refuse it
+}
+
+async function setupChip(d) {
+  chip = await detectChip(d);
+  log('', 'Chip family: ' + { '01': 'original (H)', HX: 'HX / TA / TB', HXN: 'HXN / G series' }[chip]);
+  if (chip !== 'HXN') {
+    await vendorRead(d, 0x8484); await vendorWrite(d, 0x0404, 0);
+    await vendorRead(d, 0x8484); await vendorRead(d, 0x8383);
+    await vendorRead(d, 0x8484); await vendorWrite(d, 0x0404, 1);
+    await vendorRead(d, 0x8484); await vendorRead(d, 0x8383);
+    await vendorWrite(d, 0, 1); await vendorWrite(d, 1, 0);
+    await vendorWrite(d, 2, chip === '01' ? 0x24 : 0x44);
+  }
+  // Baud rate (4 bytes, little-endian), stop bits 0 = 1, parity 0 = none, data bits 8
+  const coding = new DataView(new ArrayBuffer(7));
+  coding.setUint32(0, BAUD, true); coding.setUint8(6, 8);
+  await classWrite(d, 0x20, 0, coding.buffer);
+  if (chip === 'HXN') { await vendorWrite(d, 0x0a, 0xff); await vendorWrite(d, 0x07, 0x03); }   // no flow control, empty buffers
+  else { await vendorWrite(d, 0, 0); await vendorWrite(d, 0x08, 0); await vendorWrite(d, 0x09, 0); }
+  await setLines(d);
+
+  // Ask the chip what it is set to. Some clones do not answer, so this is not fatal.
+  try {
+    const r = await d.controlTransferIn({ requestType: 'class', recipient: 'interface', request: 0x21, value: 0, index: 0 }, 7);
+    if (r.status === 'ok' && r.data.byteLength === 7) return r.data.getUint32(0, true);
+  } catch (e) { /* no answer */ }
+  return null;
+}
+const setLines = d => classWrite(d, 0x22, ($('dtr').checked ? 1 : 0) | ($('rts').checked ? 2 : 0));
+
+// ---------- connect / disconnect ----------
+async function connect(showAll) {
+  let d = null, at = 's2';
+  busy = true; buttons();
+  try {
+    d = await navigator.usb.requestDevice({ filters: showAll ? [] : [{ vendorId: PROLIFIC }] });
+    waiting(); received = 0;
+    const name = [d.manufacturerName, d.productName].filter(Boolean).join(' ') || 'USB device';
+    const label = name + ' (' + hex4(d.vendorId) + ':' + hex4(d.productId) + ')';
+    log('', 'Picked ' + label);
+    if (d.vendorId !== PROLIFIC) throw new Error(label + ' is not a Prolific chip, so this page cannot drive it');
+    step('s2', 'ok', label);
+
+    at = 's3';
+    await d.open();
+    if (!d.configuration) await d.selectConfiguration(1);
+    await d.claimInterface(0);
+    const ends = d.configuration.interfaces.find(i => i.interfaceNumber === 0).alternate.endpoints;
+    const bulkIn = ends.find(e => e.type === 'bulk' && e.direction === 'in');
+    const bulkOut = ends.find(e => e.type === 'bulk' && e.direction === 'out');
+    if (!bulkIn || !bulkOut) throw new Error('No serial data endpoints found');
+    epIn = bulkIn.endpointNumber; epOut = bulkOut.endpointNumber; inSize = bulkIn.packetSize || 64;
+    step('s3', 'ok', 'Interface 0 claimed, endpoints in ' + epIn + ' / out ' + epOut);
+
+    at = 's4';
+    const baud = await setupChip(d);
+    if (baud !== null && baud !== BAUD) throw new Error('Chip reports ' + baud + ' baud instead of ' + BAUD);
+    step('s4', 'ok', baud === BAUD ? 'Chip confirms 9600 baud' : 'Settings accepted (chip gave no read-back)');
+    step('s5', '', 'Listening. Send something, or run the loopback test');
+    log('', 'Connected');
+    decoder = new TextDecoder();
+    dev = d;
+    readLoop(d);
+  } catch (e) {
+    if (d && d.opened) await d.close().catch(() => {});
+    if (e.name === 'NotFoundError') { step('s2', '', 'Nothing picked. If the list was empty, replug the cable or show all devices'); log('', 'No device picked'); }
+    else {
+      let hint = '';
+      if (at === 's3') hint = '. Close other serial apps, replug the cable and try again';
+      if (e.name === 'SecurityError' && at === 's2') hint = '. Open this page in its own Chrome tab over https';
+      step(at, 'bad', e.message.replace(/\.$/, '') + hint); log('err', e.name + ': ' + e.message);
+    }
+  }
+  busy = false; buttons();
+}
+
+async function disconnect(why) {
+  const d = dev;
+  if (!d) return;
+  dev = null; buttons();
+  await d.close().catch(() => {});
+  waiting(); log('', why || 'Disconnected');
+}
+
+async function readLoop(d) {
+  try {
+    while (dev === d) {
+      const r = await d.transferIn(epIn, inSize);
+      if (r.status === 'stall') { await d.clearHalt('in', epIn); continue; }
+      if (!r.data || !r.data.byteLength) continue;
+      const bytes = new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+      const text = decoder.decode(bytes, { stream: true });
+      received += bytes.length; echo = (echo + text).slice(-500);
+      step('s5', 'ok', received + (received === 1 ? ' byte' : ' bytes') + ' received');
+      log('rx', $('hex').checked ? [...bytes].map(b => b.toString(16).padStart(2, '0')).join(' ') + ' ' : text);
+    }
+  } catch (e) {
+    if (dev === d) { log('err', 'Reading stopped: ' + e.message); disconnect('Connection lost'); }
+  }
+}
+
+async function write(text) {
+  log('tx', text.replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
+  const r = await dev.transferOut(epOut, new TextEncoder().encode(text));
+  if (r.status !== 'ok') { await dev.clearHalt('out', epOut); throw new Error('Send failed: ' + r.status); }
+}
+
+// ---------- buttons ----------
+const guard = fn => async () => { try { await fn(); } catch (e) { log('err', e.message); } };
+$('connect').onclick = () => connect(false);
+$('all').onclick = () => connect(true);
+$('disconnect').onclick = () => disconnect();
+$('send').onclick = guard(async () => {
+  const text = $('text').value + { crlf: '\r\n', cr: '\r', lf: '\n', '': '' }[$('eol').value];
+  if (text) { await write(text); $('text').value = ''; }
+});
+$('text').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('send').click(); } };
+$('dtr').onchange = $('rts').onchange = guard(async () => {
+  if (dev) { await setLines(dev); log('', 'DTR ' + ($('dtr').checked ? 'on' : 'off') + ', RTS ' + ($('rts').checked ? 'on' : 'off')); }
+});
+$('loop').onclick = async () => {
+  busy = true; buttons();
+  try {
+    const token = 'LOOP' + Math.random().toString(36).slice(2, 8);
+    echo = ''; await write(token + '\r\n');
+    const end = Date.now() + 2000;
+    while (dev && Date.now() < end && !echo.includes(token)) await new Promise(r => setTimeout(r, 50));
+    if (echo.includes(token)) log('', 'Loopback passed: sending and receiving both work');
+    else log('err', 'Loopback failed: nothing matching came back. Check that TX and RX are joined');
+  } catch (e) { log('err', e.message); }
+  busy = false; buttons();
+};
+$('clear').onclick = () => $('log').replaceChildren();
+$('copy').onclick = async () => {
+  const lines = [...$('log').children].map(x => x.textContent).join('\n');
+  try { await navigator.clipboard.writeText(lines); $('copy').textContent = 'Copied'; }
+  catch (e) { $('copy').textContent = 'Copy blocked'; }
+  setTimeout(() => $('copy').textContent = 'Copy log', 1500);
+};
+
+// ---------- start ----------
+const policy = document.permissionsPolicy || document.featurePolicy;
+if (!window.isSecureContext) step('s1', 'bad', 'This page must be opened over https (or localhost)');
+else if (!navigator.usb) step('s1', 'bad', 'No WebUSB here. Open this page in Chrome itself, not inside another app');
+else if (policy && !policy.allowsFeature('usb')) step('s1', 'bad', 'USB is blocked in this preview. Open the page in its own Chrome tab');
+else step('s1', 'ok', 'WebUSB is available');
+if (navigator.usb) {
+  navigator.usb.addEventListener('disconnect', e => { log('', 'USB device unplugged'); if (e.device === dev) disconnect('Connection lost'); });
+  navigator.usb.addEventListener('connect', () => log('', 'USB device plugged in. Tap Connect'));
+}
+buttons();
+}
+</script>
+</body>
+</html>
